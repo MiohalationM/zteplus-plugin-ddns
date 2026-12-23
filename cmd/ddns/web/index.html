@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>动态域名 DDNS</title>
+  <link rel="stylesheet" href="/api/v1/rpkg-sdk/theme.css">
+  <link rel="stylesheet" href="style.css">
+  <script src="/api/v1/rpkg-sdk/bridge.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main class="stack ddns-root">
+    <!-- 顶部概览 -->
+    <section class="card">
+      <div class="card-head ddns-head">
+        <div>
+          <h1>动态域名 DDNS</h1>
+          <p class="muted">支持 Cloudflare、阿里云 DNS、腾讯云 DNSPod 与 Webhook，原生适配 IPv6 动态前缀拼接。</p>
+        </div>
+        <div class="row wrap ddns-actions">
+          <button id="btn-sync-all" class="btn" type="button">立即全部同步</button>
+          <button id="btn-add-task" class="btn primary" type="button">+ 新增域名</button>
+        </div>
+      </div>
+
+      <div class="metrics ddns-metrics">
+        <div class="metric">
+          <small>公网 IPv4</small>
+          <strong id="ov-ipv4" class="mono ddns-metric-ip">-</strong>
+        </div>
+        <div class="metric">
+          <small>IPv6 /64 前缀</small>
+          <strong id="ov-ipv6-prefix" class="mono ddns-metric-ip">-</strong>
+        </div>
+        <div class="metric">
+          <small>活跃任务</small>
+          <strong id="ov-active">0 / 0</strong>
+        </div>
+        <div class="metric">
+          <small>同步状态</small>
+          <strong id="ov-health">-</strong>
+        </div>
+      </div>
+
+      <div class="row wrap between ddns-toolbar">
+        <form id="settings-form" class="row wrap ddns-interval-form">
+          <label class="row ddns-inline-label" for="input-interval">
+            <span>检测周期</span>
+            <input id="input-interval" type="number" min="1" max="1440" value="5">
+            <span>分钟</span>
+          </label>
+          <button class="btn" type="submit">保存周期</button>
+          <span id="ov-next-sync" class="muted"></span>
+        </form>
+        <button id="btn-refresh" class="btn ghost" type="button">刷新状态</button>
+      </div>
+    </section>
+
+    <div id="notice" class="hint ddns-notice" role="status" aria-live="polite" hidden></div>
+
+    <!-- 新增 / 编辑表单 -->
+    <section id="form-card" class="card" hidden>
+      <div class="card-head">
+        <h2 id="form-title">新增域名任务</h2>
+        <button id="btn-close-form" class="btn ghost" type="button">收起</button>
+      </div>
+
+      <form id="task-form" class="stack ddns-form" novalidate>
+        <div class="ddns-field-group">
+          <span class="ddns-label">服务商</span>
+          <div class="tabs ddns-pills" id="provider-pills" role="group" aria-label="选择 DNS 服务商">
+            <button type="button" data-provider="cloudflare" aria-pressed="true">Cloudflare</button>
+            <button type="button" data-provider="alidns" aria-pressed="false">阿里云 DNS</button>
+            <button type="button" data-provider="dnspod" aria-pressed="false">腾讯云 DNSPod</button>
+            <button type="button" data-provider="webhook" aria-pressed="false">Webhook</button>
+          </div>
+        </div>
+
+        <div class="ddns-grid-2">
+          <label for="f-domain">
+            <span>完整域名 *</span>
+            <input id="f-domain" type="text" placeholder="例如 nas.example.com" autocomplete="off" spellcheck="false">
+          </label>
+          <label for="f-name">
+            <span>备注名称（可选）</span>
+            <input id="f-name" type="text" placeholder="例如 家庭 NAS">
+          </label>
+        </div>
+
+        <div class="ddns-grid-2">
+          <div class="ddns-field-group">
+            <span class="ddns-label">记录类型</span>
+            <div class="tabs ddns-pills" id="type-pills" role="group" aria-label="选择记录类型">
+              <button type="button" data-type="AAAA" aria-pressed="true">AAAA (IPv6)</button>
+              <button type="button" data-type="A" aria-pressed="false">A (IPv4)</button>
+            </div>
+          </div>
+          <label for="f-ttl">
+            <span id="label-ttl">TTL（秒，Cloudflare 填 1 为自动）</span>
+            <input id="f-ttl" type="number" min="0" max="86400" value="600">
+          </label>
+        </div>
+
+        <!-- 服务商凭据 -->
+        <div class="inset stack ddns-subpanel">
+          <div id="prov-cloudflare" class="stack ddns-subfields">
+            <div class="ddns-grid-2">
+              <label for="f-cf-token">
+                <span>API Token *</span>
+                <input id="f-cf-token" type="password" placeholder="需要 Zone DNS 编辑权限" autocomplete="new-password">
+              </label>
+              <label for="f-cf-zone-id">
+                <span>Zone ID（可选，留空自动查找）</span>
+                <input id="f-cf-zone-id" type="text" placeholder="自动通过域名匹配" autocomplete="off" spellcheck="false">
+              </label>
+            </div>
+            <div class="ddns-grid-2">
+              <label for="f-cf-zone">
+                <span>根域名覆盖（可选）</span>
+                <input id="f-cf-zone" type="text" placeholder="例如 example.com" autocomplete="off" spellcheck="false">
+              </label>
+              <label class="row ddns-toggle-row" for="f-cf-proxied">
+                <input id="f-cf-proxied" class="toggle" type="checkbox">
+                <span>开启 Cloudflare 代理（橙云）</span>
+              </label>
+            </div>
+          </div>
+
+          <div id="prov-alidns" class="stack ddns-subfields" hidden>
+            <div class="ddns-grid-2">
+              <label for="f-ali-key">
+                <span>AccessKey ID *</span>
+                <input id="f-ali-key" type="text" placeholder="阿里云 RAM AccessKey ID" autocomplete="off" spellcheck="false">
+              </label>
+              <label for="f-ali-secret">
+                <span>AccessKey Secret *</span>
+                <input id="f-ali-secret" type="password" placeholder="仅保存在本机 0600 文件" autocomplete="new-password">
+              </label>
+            </div>
+            <label for="f-ali-zone">
+              <span>根域名覆盖（可选，自动识别 .com.cn 等）</span>
+              <input id="f-ali-zone" type="text" placeholder="例如 example.com.cn" autocomplete="off" spellcheck="false">
+            </label>
+          </div>
+
+          <div id="prov-dnspod" class="stack ddns-subfields" hidden>
+            <div class="ddns-grid-2">
+              <label for="f-dp-key">
+                <span>SecretId *</span>
+                <input id="f-dp-key" type="text" placeholder="腾讯云 API SecretId" autocomplete="off" spellcheck="false">
+              </label>
+              <label for="f-dp-secret">
+                <span>SecretKey *</span>
+                <input id="f-dp-secret" type="password" placeholder="仅保存在本机 0600 文件" autocomplete="new-password">
+              </label>
+            </div>
+            <label for="f-dp-zone">
+              <span>根域名覆盖（可选，自动识别 .com.cn 等）</span>
+              <input id="f-dp-zone" type="text" placeholder="例如 example.com" autocomplete="off" spellcheck="false">
+            </label>
+          </div>
+
+          <div id="prov-webhook" class="stack ddns-subfields" hidden>
+            <div class="ddns-grid-webhook">
+              <label for="f-wh-url">
+                <span>Webhook URL *</span>
+                <input id="f-wh-url" type="url" placeholder="https://example.com/hook?ip={ip}&domain={domain}" autocomplete="off" spellcheck="false">
+              </label>
+              <label for="f-wh-method">
+                <span>请求方式</span>
+                <select id="f-wh-method">
+                  <option value="GET">GET</option>
+                  <option value="POST">POST</option>
+                  <option value="PUT">PUT</option>
+                </select>
+              </label>
+            </div>
+            <p class="muted">支持占位符：<code>{ip}</code>、<code>{domain}</code>、<code>{record_type}</code>、<code>{ttl}</code>。URL 中的参数值会自动进行 URL 编码并脱敏展示。</p>
+            <label for="f-wh-headers">
+              <span>自定义请求头（可选，每行一条 Key: Value）</span>
+              <textarea id="f-wh-headers" placeholder="Authorization: Bearer your-token"></textarea>
+            </label>
+            <label id="wh-body-wrap" for="f-wh-body" hidden>
+              <span>请求体模板（POST/PUT 可选）</span>
+              <textarea id="f-wh-body" placeholder='{"domain":"{domain}","ip":"{ip}","type":"{record_type}"}'></textarea>
+            </label>
+          </div>
+        </div>
+
+        <!-- IP 来源与实时预览 -->
+        <div class="inset stack ddns-subpanel">
+          <div class="ddns-field-group">
+            <span class="ddns-label">IP 获取方式</span>
+            <div class="tabs ddns-pills" id="source-pills" role="group" aria-label="选择 IP 获取方式">
+              <button type="button" data-source="interface" aria-pressed="true">路由器网卡直读</button>
+              <button type="button" data-source="ipv6_prefix_suffix" aria-pressed="false">IPv6 前缀 + 设备后缀</button>
+              <button type="button" data-source="url" aria-pressed="false">公网探测地址</button>
+            </div>
+          </div>
+
+          <div id="src-interface" class="ddns-subfields">
+            <label for="f-iface">
+              <span>选择网卡</span>
+              <select id="f-iface"></select>
+            </label>
+          </div>
+
+          <div id="src-ipv6-prefix" class="stack ddns-subfields" hidden>
+            <div class="ddns-grid-2">
+              <label for="f-pfx-iface">
+                <span>前缀来源网卡</span>
+                <select id="f-pfx-iface"></select>
+              </label>
+              <label for="f-ipv6-suffix">
+                <span>内网设备 IPv6 后缀 *</span>
+                <input id="f-ipv6-suffix" type="text" placeholder="::1a2b:3c4d:5e6f:7890" autocomplete="off" spellcheck="false">
+              </label>
+            </div>
+            <p class="hint blue">搭配 ZTEPlus 内置「IPv6 动态前缀后缀放行」使用：宽带重拨前缀变化后，自动拼接设备固定后缀并更新域名。</p>
+          </div>
+
+          <div id="src-url" class="ddns-subfields" hidden>
+            <label for="f-ip-url">
+              <span>探测地址（可选，留空使用内置默认源）</span>
+              <input id="f-ip-url" type="url" placeholder="留空默认 IPv4 用 4.ipw.cn / IPv6 用 6.ipw.cn" autocomplete="off" spellcheck="false">
+            </label>
+          </div>
+
+          <div class="row wrap ddns-preview-bar">
+            <button id="btn-preview-ip" class="btn" type="button">测试获取当前 IP</button>
+            <span id="preview-result" class="muted">保存前可先预览即将写入 DNS 的准确地址。</span>
+          </div>
+        </div>
+
+        <div id="form-error" class="hint red" role="alert" hidden></div>
+
+        <div class="row wrap between ddns-form-foot">
+          <label class="row ddns-toggle-row" for="f-enabled">
+            <input id="f-enabled" class="toggle" type="checkbox" checked>
+            <span>启用此域名任务</span>
+          </label>
+          <div class="row wrap">
+            <button id="btn-cancel-form" class="btn" type="button">取消</button>
+            <button id="btn-save-task" class="btn primary" type="submit">保存任务</button>
+          </div>
+        </div>
+      </form>
+    </section>
+
+    <!-- 任务列表 -->
+    <section class="stack ddns-section">
+      <div class="row between wrap">
+        <h2>域名任务</h2>
+        <span id="task-count-hint" class="muted">共 0 条</span>
+      </div>
+      <div id="task-list" class="ddns-task-grid"></div>
+    </section>
+
+    <!-- 同步历史 -->
+    <section class="card">
+      <div class="card-head">
+        <h2>最近同步记录</h2>
+        <span id="history-count" class="muted">仅保留内存最近 40 条</span>
+      </div>
+      <div id="history-empty" class="empty">暂无同步记录，新增域名并同步后会在此展示。</div>
+      <div id="history-wrap" hidden>
+        <table class="table">
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>域名</th>
+              <th>地址变化</th>
+              <th>状态</th>
+              <th>说明</th>
+            </tr>
+          </thead>
+          <tbody id="history-body"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

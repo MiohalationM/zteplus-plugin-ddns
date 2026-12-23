@@ -1,0 +1,32 @@
+{
+  "format": 1,
+  "id": "ddns",
+  "name": "动态域名 DDNS",
+  "version": "1.0.0",
+  "revision": 1,
+  "description": "轻量零依赖多平台动态域名同步（Cloudflare / 阿里云 / 腾讯云 DNSPod / Webhook），原生支持 IPv6 动态前缀+设备后缀拼接。",
+  "author": "ZTEPlus Official",
+  "arch": "arm64",
+  "kind": "service",
+  "entry": "bin/run.sh",
+  "restart": "on_failure",
+  "memory_mb": 24,
+  "cpu_affinity": "auto",
+  "web_ui": {
+    "port": 9112,
+    "path": "/",
+    "mount": "menu",
+    "title": "动态域名"
+  },
+  "actions": [
+    {
+      "id": "sync",
+      "label": "立即同步",
+      "command": "scripts/sync.sh",
+      "timeout_s": 20
+    }
+  ],
+  "mcp": {
+    "expose_status": true
+  }
+}
