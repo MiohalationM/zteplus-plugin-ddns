@@ -2,8 +2,8 @@
   "format": 1,
   "id": "ddns",
   "name": "动态域名 DDNS",
-  "version": "1.0.1",
-  "revision": 2,
+  "version": "1.1.0",
+  "revision": 3,
   "description": "轻量零依赖多平台动态域名同步（Cloudflare / 阿里云 / 腾讯云 DNSPod / Webhook），原生支持 IPv6 动态前缀+设备后缀拼接。",
   "author": "ZTEPlus Official",
   "arch": "arm64",
@@ -12,6 +12,16 @@
   "restart": "on_failure",
   "memory_mb": 24,
   "cpu_affinity": "auto",
+  "host_api": [
+    "notify",
+    "summary:write"
+  ],
+  "requires_pkg": {
+    "id": "zteplus-box",
+    "min_version": "2.1.0",
+    "repo": "MiohalationM/zteplus-plugin-box",
+    "optional": true
+  },
   "web_ui": {
     "port": 9112,
     "path": "/",

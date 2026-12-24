@@ -36,20 +36,24 @@ ZTEPlus v2 官方轻量多平台动态域名 `.rpkg` 插件。基于纯 Go 标�
 
 ## 目录结构
 
-- `manifest.json`：RPKG v1 清单（`arch: "arm64"`，`web_ui.port: 9112`，`mount: "menu"`，`actions: [sync]`）。
-- `bin/run.sh`：启动时按校验和将 `bin/ddns.xz` 原子解压至内存盘 `${RPKG_RUNTIME_DIR}/ddns` 后 `exec` 运行。
-- `scripts/sync.sh`：面板快捷动作脚本，调用内置 `ddns --sync` 触发一次全量同步（零外部工具依赖）。
-- `pack.sh`：交叉编译 `linux/arm64`、`xz -9e --lzma2=dict=2MiB --check=crc32` 压缩、确定性 `.rpkg` 打包与 Go/Python 双端校验。
-- `verify.sh`：离线 `-race` 单测、Shell 语法检查与双次打包逐字节一致性核验。
+- `manifest.json`：独立版 RPKG v1.1 清单（兼容 `v2.0.x` 与 `v2.1+`，`host_api: ["notify","summary:write"]`，可选复用 `zteplus-box`）。
+- `manifest.shared.json`：精简壳版 `-shared.rpkg` 清单（`min_host_version: "2.1.0"`，强依赖 `zteplus-box`，无内置二进制）。
+- `applet/`：导出 `func Main()` 的纯标准库多合一（`zteplus-box` / `zteplus-compact`）applet 包；`cmd/ddns/main.go` 为薄入口。
+- `bin/run.sh`：按 `RPKG_DEP_BIN` → `RPKG_BUILTIN_BOX` → `RPKG_SHARED_BOX` → `bin/ddns.xz` 顺序启动，监听 `127.0.0.1:${RPKG_ADMIN_PORT:-9112}`；检测到 `RPKG_HOST_API` / `RPKG_HOST_TOKEN` 时自动非阻塞上报脱敏摘要（绝不包含 Token/密钥）。
+- `scripts/sync.sh`：面板快捷动作脚本，支持共享运行时与动态 `RPKG_ADMIN_PORT`，调用内置 `ddns --sync` 触发一次全量同步。
+- `pack.sh`：支持独立版（默认）、`--shared` 精简壳版及 `--all` 双变体确定性打包与 Go/Python 双端校验。
+- `verify.sh`：离线 `-race` 单测、Shell/JS 语法检查、薄壳保护核验与双变体逐字节一致性核验。
 
 ## 本地打包与验证
 
 ```sh
-# 完整离线验证（单测 + 语法 + 双次打包一致性 + Go/Python 双端校验）
-bash plugins/ddns/verify.sh
+# 完整离线验证（单测 + 语法 + 薄壳保护 + 双变体双次打包一致性 + Go/Python 双端校验）
+ZTEPLUS_ROOT=/path/to/zteplus bash verify.sh
 
-# 输出可安装插件包（可选签名：设置 RPKG_SIGN_KEY 与 RPKG_PUB_KEY）
-bash plugins/ddns/pack.sh /tmp/ddns.rpkg
+# 打包独立版 / 精简壳版 / 双变体（可选签名：RPKG_SIGN_KEY 与 RPKG_PUB_KEY）
+ZTEPLUS_ROOT=/path/to/zteplus bash pack.sh /tmp/ddns-1.1.0-arm64.rpkg
+ZTEPLUS_ROOT=/path/to/zteplus bash pack.sh --shared /tmp/ddns-1.1.0-arm64-shared.rpkg
+ZTEPLUS_ROOT=/path/to/zteplus bash pack.sh --all /tmp/out
 ```
 
 ## 安全说明

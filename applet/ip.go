@@ -1,4 +1,4 @@
-package main
+package applet
 
 import (
 	"context"
@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 )
@@ -120,9 +121,10 @@ func shouldSkipAutoInterface(name string) bool {
 
 func ifacePriority(name string, preferLANPrefix bool) int {
 	l := strings.ToLower(name)
+	lanBridge := strings.ToLower(strings.TrimSpace(os.Getenv("RPKG_LAN_BRIDGE")))
 	if preferLANPrefix {
 		switch {
-		case l == "br0" || l == "br-lan":
+		case (lanBridge != "" && l == lanBridge) || l == "br0" || l == "br-lan":
 			return 0
 		case strings.HasPrefix(l, "br"):
 			return 1
@@ -141,7 +143,7 @@ func ifacePriority(name string, preferLANPrefix bool) int {
 		return 1
 	case strings.HasPrefix(l, "eth"):
 		return 2
-	case l == "br0" || l == "br-lan":
+	case (lanBridge != "" && l == lanBridge) || l == "br0" || l == "br-lan":
 		return 3
 	default:
 		return 4

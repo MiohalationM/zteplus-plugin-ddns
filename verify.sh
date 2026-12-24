@@ -1,12 +1,17 @@
 #!/usr/bin/env bash
-# Offline verification: Go race tests, shell syntax, reproducible double-pack, and dual verification.
+# Offline verification: Go race tests, shell syntax, thin-shell guard, reproducible double-pack, and dual verification.
 set -euo pipefail
 umask 077
 
 export GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local GOTELEMETRY=off
 
 PLUGIN_DIR="$(cd "$(dirname "$0")" && pwd)"
-REPO_ROOT="$(cd "${PLUGIN_DIR}/../.." && pwd)"
+REPO_ROOT="${ZTEPLUS_ROOT:-$(cd "${PLUGIN_DIR}/../.." && pwd)}"
+VERIFY_PY="${REPO_ROOT}/tools/verify_rpkg.py"
+if [[ ! -f "${VERIFY_PY}" ]]; then
+  VERIFY_PY="${PLUGIN_DIR}/tools/verify_rpkg.py"
+fi
+PYTHON="$(command -v python3)"
 SCRATCH="$(mktemp -d)"
 trap 'rm -rf -- "${SCRATCH}"' EXIT
 
@@ -17,6 +22,9 @@ done
 for script in "${PLUGIN_DIR}/pack.sh" "${PLUGIN_DIR}/verify.sh"; do
   bash -n "$script"
 done
+if command -v node >/dev/null 2>&1; then
+  node --check "${PLUGIN_DIR}/applet/web/app.js"
+fi
 
 echo "[2/4] Running offline Go tests with -race..."
 (
@@ -26,21 +34,64 @@ echo "[2/4] Running offline Go tests with -race..."
   CGO_ENABLED=1 go test -race -count=1 ./...
 )
 
-echo "[3/4] Packing twice to verify deterministic reproducibility..."
-PKG_A="${SCRATCH}/ddns-a.rpkg"
-PKG_B="${SCRATCH}/ddns-b.rpkg"
-bash "${PLUGIN_DIR}/pack.sh" "${PKG_A}"
-bash "${PLUGIN_DIR}/pack.sh" "${PKG_B}"
-cmp "${PKG_A}" "${PKG_B}"
+# Thin-shell guard: without box env vars or bin/ddns.xz, run.sh must fail cleanly.
+mkdir -p "${SCRATCH}/thin/bin" "${SCRATCH}/thin-data" "${SCRATCH}/thin-run"
+cp "${PLUGIN_DIR}/bin/run.sh" "${SCRATCH}/thin/bin/"
+if RPKG_PKG_DIR="${SCRATCH}/thin" RPKG_DATA_DIR="${SCRATCH}/thin-data" RPKG_RUNTIME_DIR="${SCRATCH}/thin-run" \
+  sh "${SCRATCH}/thin/bin/run.sh" >/dev/null 2>&1; then
+  echo "run.sh unexpectedly succeeded without payload or shared box" >&2
+  exit 1
+fi
 
-echo "[4/4] Reproducible check passed."
-PYTHON="$(command -v python3)"
-"${PYTHON}" -I -B -S - "${PKG_A}" <<'PY'
+echo "[3/4] Packing both variants twice to verify deterministic reproducibility..."
+(
+  cd "${REPO_ROOT}/src/zteplus"
+  go build -trimpath -buildvcs=false -o "${SCRATCH}/rpkg" ./cmd/rpkg
+)
+"${SCRATCH}/rpkg" keygen -key "${SCRATCH}/test.key" -pub "${SCRATCH}/test.pub" >/dev/null
+
+mkdir -p "${SCRATCH}/out-1" "${SCRATCH}/out-2"
+RPKG_SIGN_KEY="${SCRATCH}/test.key" RPKG_PUB_KEY="${SCRATCH}/test.pub" \
+  ZTEPLUS_ROOT="${REPO_ROOT}" bash "${PLUGIN_DIR}/pack.sh" --all "${SCRATCH}/out-1"
+RPKG_SIGN_KEY="${SCRATCH}/test.key" RPKG_PUB_KEY="${SCRATCH}/test.pub" \
+  ZTEPLUS_ROOT="${REPO_ROOT}" bash "${PLUGIN_DIR}/pack.sh" --all "${SCRATCH}/out-2"
+
+VERSION="$("${PYTHON}" -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "${PLUGIN_DIR}/manifest.json")"
+for name in "ddns-${VERSION}-arm64.rpkg" "ddns-${VERSION}-arm64-shared.rpkg"; do
+  cmp "${SCRATCH}/out-1/${name}" "${SCRATCH}/out-2/${name}"
+  "${SCRATCH}/rpkg" verify -in "${SCRATCH}/out-1/${name}" -pub "${SCRATCH}/test.pub" > "${SCRATCH}/go-${name}.json"
+  env -i HOME="${SCRATCH}" PATH='' "${PYTHON}" -I -B -S \
+    "${VERIFY_PY}" --pub "${SCRATCH}/test.pub" --in "${SCRATCH}/out-1/${name}" \
+    > "${SCRATCH}/py-${name}.json"
+done
+
+echo "[4/4] Cross-checking Go and Python verifiers..."
+"${PYTHON}" -I -B -S - "${SCRATCH}" "${VERSION}" <<'PY'
 import hashlib
+import json
 from pathlib import Path
 import sys
 
-p = Path(sys.argv[1])
-raw = p.read_bytes()
-print(f"Verified deterministic ddns.rpkg: {len(raw)} bytes, SHA-256 {hashlib.sha256(raw).hexdigest()}")
+root = Path(sys.argv[1])
+ver = sys.argv[2]
+for name, want_optional in (
+    (f"ddns-{ver}-arm64.rpkg", True),
+    (f"ddns-{ver}-arm64-shared.rpkg", False),
+):
+    pkg = root / "out-1" / name
+    digest = hashlib.sha256(pkg.read_bytes()).hexdigest()
+    go_rep = json.loads((root / f"go-{name}.json").read_bytes())
+    py_rep = json.loads((root / f"py-{name}.json").read_bytes())
+    if (go_rep["manifest"]["id"], go_rep["manifest"]["arch"], go_rep["package_sha256"], go_rep["signature_status"]) != (
+        "ddns", "arm64", digest, "verified"
+    ):
+        raise SystemExit(f"Go verify mismatch for {name}")
+    if (py_rep["id"], py_rep["arch"], py_rep["package_sha256"], py_rep["signature_status"]) != (
+        "ddns", "arm64", digest, "verified"
+    ):
+        raise SystemExit(f"Python verify mismatch for {name}")
+    req = go_rep["manifest"].get("requires_pkg") or {}
+    if req.get("id") != "zteplus-box" or bool(req.get("optional")) != want_optional:
+        raise SystemExit(f"Unexpected requires_pkg in {name}: {req}")
+    print(f"Verified {name}: {pkg.stat().st_size} B, SHA-256 {digest}")
 PY

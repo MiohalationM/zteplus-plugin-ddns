@@ -1,4 +1,4 @@
-package main
+package applet
 
 import (
 	"context"
@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -40,6 +41,7 @@ type Store struct {
 	providers   ProviderConfig
 	netSnap     netSnapshot
 	notifier    *hostNotifier
+	summary     *summaryReporter
 }
 
 func defaultFreeSpace(dir string) (uint64, error) {
@@ -71,6 +73,7 @@ func newStore(dir string, providers ProviderConfig, snap netSnapshot) (*Store, e
 		netSnap:     snap,
 		notifier:    newHostNotifierFromEnv(),
 	}
+	s.summary = newSummaryReporterFromEnv(s.buildSummary)
 	if err := s.load(); err != nil {
 		return nil, err
 	}
@@ -399,25 +402,70 @@ func (s *Store) ListTasks() []TaskView {
 	return out
 }
 
+func (s *Store) buildSummary() summaryPayload {
+	s.mu.Lock()
+	enabled, synced, errored := 0, 0, 0
+	lastStatus := StatusIdle
+	var latestAt string
+	for _, t := range s.state.Tasks {
+		if !t.Enabled {
+			continue
+		}
+		enabled++
+		switch t.LastStatus {
+		case StatusUpdated, StatusUnchanged:
+			synced++
+		case StatusError:
+			errored++
+		}
+		if t.LastSyncAt != "" && t.LastSyncAt >= latestAt {
+			latestAt = t.LastSyncAt
+			lastStatus = t.LastStatus
+		}
+	}
+	interval := s.state.IntervalMinutes
+	s.mu.Unlock()
+
+	metrics := map[string]string{
+		"enabled":    strconv.Itoa(enabled),
+		"synced":     strconv.Itoa(synced),
+		"errors":     strconv.Itoa(errored),
+		"status":     lastStatus,
+		"interval_m": strconv.Itoa(interval),
+	}
+	var text string
+	switch {
+	case enabled == 0:
+		text = "空闲（无已启用 DDNS 任务）"
+	case errored > 0:
+		text = fmt.Sprintf("已启用 %d 项 · 已同步 %d · 失败 %d", enabled, synced, errored)
+	default:
+		text = fmt.Sprintf("已启用 %d 项 · 已同步 %d · 状态 %s", enabled, synced, lastStatus)
+	}
+	return summaryPayload{Text: text, Metrics: metrics}
+}
+
 func (s *Store) CreateTask(in TaskInput) (TaskView, error) {
 	t, err := validateAndBuildTask(in, nil)
 	if err != nil {
 		return TaskView{}, err
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	prev := append([]Task(nil), s.state.Tasks...)
 	s.state.Tasks = append(s.state.Tasks, t)
 	if err := s.saveLocked(); err != nil {
 		s.state.Tasks = prev
+		s.mu.Unlock()
 		return TaskView{}, err
 	}
-	return redactTask(t), nil
+	view := redactTask(t)
+	s.mu.Unlock()
+	s.summary.trigger()
+	return view, nil
 }
 
 func (s *Store) UpdateTask(id string, in TaskInput) (TaskView, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	idx := -1
 	for i := range s.state.Tasks {
 		if s.state.Tasks[i].ID == id {
@@ -426,11 +474,13 @@ func (s *Store) UpdateTask(id string, in TaskInput) (TaskView, error) {
 		}
 	}
 	if idx < 0 {
+		s.mu.Unlock()
 		return TaskView{}, errNotFound
 	}
 	old := s.state.Tasks[idx]
 	updated, err := validateAndBuildTask(in, &old)
 	if err != nil {
+		s.mu.Unlock()
 		return TaskView{}, err
 	}
 	// The builder copies runtime fields from old. Only a display name change
@@ -445,6 +495,7 @@ func (s *Store) UpdateTask(id string, in TaskInput) (TaskView, error) {
 	s.state.Tasks[idx] = updated
 	if err := s.saveLocked(); err != nil {
 		s.state.Tasks[idx] = old
+		s.mu.Unlock()
 		return TaskView{}, err
 	}
 	if updated.Revision != old.Revision {
@@ -453,12 +504,14 @@ func (s *Store) UpdateTask(id string, in TaskInput) (TaskView, error) {
 			s.nextSyncAt = s.now()
 		}
 	}
-	return redactTask(updated), nil
+	view := redactTask(updated)
+	s.mu.Unlock()
+	s.summary.trigger()
+	return view, nil
 }
 
 func (s *Store) DeleteTask(id string) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	idx := -1
 	for i := range s.state.Tasks {
 		if s.state.Tasks[i].ID == id {
@@ -467,15 +520,19 @@ func (s *Store) DeleteTask(id string) error {
 		}
 	}
 	if idx < 0 {
+		s.mu.Unlock()
 		return errNotFound
 	}
 	prev := append([]Task(nil), s.state.Tasks...)
 	s.state.Tasks = append(s.state.Tasks[:idx], s.state.Tasks[idx+1:]...)
 	if err := s.saveLocked(); err != nil {
 		s.state.Tasks = prev
+		s.mu.Unlock()
 		return err
 	}
 	delete(s.runtime, id)
+	s.mu.Unlock()
+	s.summary.trigger()
 	return nil
 }
 
@@ -484,14 +541,16 @@ func (s *Store) SetInterval(minutes int) (int, error) {
 		return 0, fmt.Errorf("检测周期范围应为 %d..%d 分钟", minIntervalMin, maxIntervalMin)
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	old := s.state.IntervalMinutes
 	s.state.IntervalMinutes = minutes
 	if err := s.saveLocked(); err != nil {
 		s.state.IntervalMinutes = old
+		s.mu.Unlock()
 		return 0, err
 	}
 	s.nextSyncAt = s.now().Add(time.Duration(minutes) * time.Minute)
+	s.mu.Unlock()
+	s.summary.trigger()
 	return minutes, nil
 }
 
@@ -660,7 +719,9 @@ func (s *Store) commitResult(task Task, oldIP, newIP, status, msg string, now ti
 		log.Printf("ddns: updated %s (%s) -> %s", task.Domain, task.RecordType, newIP)
 	}
 	notifier := s.notifier
+	summary := s.summary
 	s.mu.Unlock()
+	summary.trigger()
 
 	if notifier.Enabled() {
 		switch {

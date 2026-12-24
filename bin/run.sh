@@ -6,6 +6,7 @@ if [ "${SCRIPT_DIR}" = "$0" ]; then SCRIPT_DIR="."; fi
 PKG_DIR="${RPKG_PKG_DIR:-$(CDPATH= cd -- "${SCRIPT_DIR}/.." && pwd)}"
 RUNTIME_DIR="${RPKG_RUNTIME_DIR:-/tmp/zteplus-ddns}"
 DATA_DIR="${RPKG_DATA_DIR:-$PKG_DIR/data}"
+LISTEN_ADDR="127.0.0.1:${RPKG_ADMIN_PORT:-9112}"
 
 SRC="${PKG_DIR}/bin/ddns.xz"
 DST="${RUNTIME_DIR}/ddns"
@@ -13,8 +14,25 @@ STAMP="${RUNTIME_DIR}/ddns.stamp"
 
 mkdir -p "${RUNTIME_DIR}" "${DATA_DIR}"
 
+# 1. Prefer RPKG v1.1 requires_pkg runtime binary (zteplus-box).
+if [ -n "${RPKG_DEP_BIN:-}" ] && [ -x "$RPKG_DEP_BIN" ] && "$RPKG_DEP_BIN" --has ddns >/dev/null 2>&1; then
+  export GOMEMLIMIT="${GOMEMLIMIT:-20MiB}" GOMAXPROCS="${GOMAXPROCS:-1}"
+  exec "$RPKG_DEP_BIN" ddns --listen "$LISTEN_ADDR" --data-dir "$DATA_DIR"
+fi
+# 2. Prefer compact host binary with built-in pure-stdlib applets.
+if [ -n "${RPKG_BUILTIN_BOX:-}" ] && [ -x "$RPKG_BUILTIN_BOX" ] && "$RPKG_BUILTIN_BOX" --applet --has ddns >/dev/null 2>&1; then
+  export GOMEMLIMIT="${GOMEMLIMIT:-20MiB}" GOMAXPROCS="${GOMAXPROCS:-1}"
+  exec "$RPKG_BUILTIN_BOX" --applet ddns --listen "$LISTEN_ADDR" --data-dir "$DATA_DIR"
+fi
+# 3. Prefer host-provided shared multi-call binary.
+if [ -n "${RPKG_SHARED_BOX:-}" ] && [ -x "$RPKG_SHARED_BOX" ] && "$RPKG_SHARED_BOX" --has ddns >/dev/null 2>&1; then
+  export GOMEMLIMIT="${GOMEMLIMIT:-20MiB}" GOMAXPROCS="${GOMAXPROCS:-1}"
+  exec "$RPKG_SHARED_BOX" ddns --listen "$LISTEN_ADDR" --data-dir "$DATA_DIR"
+fi
+
+# 4. Standalone fallback: decompress bin/ddns.xz into tmpfs.
 if [ ! -f "${SRC}" ]; then
-  echo "ddns: missing compressed binary ${SRC}" >&2
+  echo "ddns: missing payload ${SRC} (thin-shell package requires zteplus-box runtime or ZTEPlus v2.1+ built-in runtime)" >&2
   exit 1
 fi
 
@@ -58,4 +76,4 @@ if [ -z "$WANT_STAMP" ] || [ ! -x "$DST" ] || [ ! -s "$DST" ] || [ "$CUR_STAMP" 
   mv -f "${STAMP}.tmp.$$" "$STAMP"
 fi
 
-exec "${DST}" --listen 127.0.0.1:9112 --data-dir "${DATA_DIR}"
+exec "${DST}" --listen "${LISTEN_ADDR}" --data-dir "${DATA_DIR}"
