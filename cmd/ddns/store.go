@@ -39,6 +39,7 @@ type Store struct {
 	freeSpaceFn func(dir string) (uint64, error)
 	providers   ProviderConfig
 	netSnap     netSnapshot
+	notifier    *hostNotifier
 }
 
 func defaultFreeSpace(dir string) (uint64, error) {
@@ -68,6 +69,7 @@ func newStore(dir string, providers ProviderConfig, snap netSnapshot) (*Store, e
 		freeSpaceFn: defaultFreeSpace,
 		providers:   providers,
 		netSnap:     snap,
+		notifier:    newHostNotifierFromEnv(),
 	}
 	if err := s.load(); err != nil {
 		return nil, err
@@ -591,7 +593,6 @@ func (s *Store) syncOne(ctx context.Context, task Task, manual bool) SyncResult 
 func (s *Store) commitResult(task Task, oldIP, newIP, status, msg string, now time.Time, nowStr string, manual bool) SyncResult {
 	msg = scrubSecrets(msg, &task)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	idx := -1
 	for i := range s.state.Tasks {
@@ -601,6 +602,7 @@ func (s *Store) commitResult(task Task, oldIP, newIP, status, msg string, now ti
 		}
 	}
 	if idx < 0 || s.state.Tasks[idx].Revision != task.Revision {
+		s.mu.Unlock()
 		return SyncResult{TaskID: task.ID, Domain: task.Domain, Status: StatusError, Message: "任务已修改或删除，已忽略本次同步结果"}
 	}
 
@@ -656,6 +658,27 @@ func (s *Store) commitResult(task Task, oldIP, newIP, status, msg string, now ti
 	}
 	if status == StatusUpdated {
 		log.Printf("ddns: updated %s (%s) -> %s", task.Domain, task.RecordType, newIP)
+	}
+	notifier := s.notifier
+	s.mu.Unlock()
+
+	if notifier.Enabled() {
+		switch {
+		case status == StatusUpdated:
+			detail := fmt.Sprintf("%s (%s) -> %s", task.Domain, task.RecordType, newIP)
+			if oldIP != "" && !equalIP(oldIP, newIP) {
+				detail = fmt.Sprintf("%s (%s) %s -> %s", task.Domain, task.RecordType, oldIP, newIP)
+			}
+			notifier.Send(context.Background(), "DDNS 记录已更新", detail, "info", "ddns-up-"+task.ID)
+		case status == StatusError && prevStatus != StatusError:
+			notifier.Send(context.Background(), "DDNS 同步失败", fmt.Sprintf("%s (%s)：%s", task.Domain, task.RecordType, msg), "warn", "ddns-err-"+task.ID)
+		case prevStatus == StatusError && status != StatusError:
+			detail := fmt.Sprintf("%s (%s) 已恢复正常", task.Domain, task.RecordType)
+			if newIP != "" {
+				detail += "（" + newIP + "）"
+			}
+			notifier.Send(context.Background(), "DDNS 已恢复正常", detail, "info", "ddns-ok-"+task.ID)
+		}
 	}
 	return SyncResult{
 		TaskID:  task.ID,

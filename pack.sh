@@ -6,8 +6,8 @@ umask 077
 export GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local GOTELEMETRY=off
 
 PLUGIN_DIR="$(cd "$(dirname "$0")" && pwd)"
-REPO_ROOT="$(cd "${PLUGIN_DIR}/../.." && pwd)"
-OUT_PKG="${1:-${PLUGIN_DIR}/ddns-1.0.0-arm64.rpkg}"
+REPO_ROOT="${ZTEPLUS_ROOT:-$(cd "${PLUGIN_DIR}/../.." && pwd)}"
+OUT_PKG="${1:-${PLUGIN_DIR}/ddns-1.0.1-arm64.rpkg}"
 PUB_KEY="${RPKG_PUB_KEY:-}"
 SIGN_KEY="${RPKG_SIGN_KEY:-}"
 
