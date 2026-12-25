@@ -421,7 +421,7 @@ func resolveTaskIP(ctx context.Context, client *http.Client, snap netSnapshot, r
 
 func resolveIPFromURL(ctx context.Context, client *http.Client, recordType, rawURL string) (string, string, error) {
 	if client == nil {
-		client = &http.Client{Timeout: httpTimeout}
+		client = defaultOutboundHTTPClient()
 	}
 	var urls []string
 	rawURL = strings.TrimSpace(rawURL)

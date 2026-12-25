@@ -42,6 +42,9 @@ type Store struct {
 	netSnap     netSnapshot
 	notifier    *hostNotifier
 	summary     *summaryReporter
+	wanCh       chan struct{}
+	wanDebounce time.Duration
+	initDelay   time.Duration
 }
 
 func defaultFreeSpace(dir string) (uint64, error) {
@@ -72,6 +75,9 @@ func newStore(dir string, providers ProviderConfig, snap netSnapshot) (*Store, e
 		providers:   providers,
 		netSnap:     snap,
 		notifier:    newHostNotifierFromEnv(),
+		wanCh:       make(chan struct{}, 1),
+		wanDebounce: defaultWANDebounce,
+		initDelay:   3 * time.Second,
 	}
 	s.summary = newSummaryReporterFromEnv(s.buildSummary)
 	if err := s.load(); err != nil {
@@ -751,17 +757,79 @@ func (s *Store) commitResult(task Task, oldIP, newIP, status, msg string, now ti
 	}
 }
 
-func (s *Store) runScheduler(ctx context.Context) {
-	// Initial quick pass shortly after startup to ensure records converge promptly.
-	initTimer := time.NewTimer(3 * time.Second)
-	defer initTimer.Stop()
-	select {
-	case <-ctx.Done():
+// TriggerWANEvent requests a debounced DDNS sync after a host WAN event.
+// Unlike manual sync, unchanged IPs still hit the scheduled fast path (zero flash wear).
+func (s *Store) TriggerWANEvent() {
+	if s == nil || s.wanCh == nil {
 		return
-	case <-initTimer.C:
-		syncCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-		_, _ = s.Sync(syncCtx, "", false)
-		cancel()
+	}
+	select {
+	case s.wanCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Store) runScheduledSync(ctx context.Context, clearBackoff bool) {
+	if clearBackoff {
+		s.mu.Lock()
+		for _, rt := range s.runtime {
+			if rt != nil {
+				rt.backoffUntil = time.Time{}
+			}
+		}
+		s.mu.Unlock()
+	}
+	syncCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	_, _ = s.Sync(syncCtx, "", false)
+	cancel()
+}
+
+func (s *Store) runScheduler(ctx context.Context) {
+	debounce := s.wanDebounce
+	if debounce <= 0 {
+		debounce = defaultWANDebounce
+	}
+	initDelay := s.initDelay
+	if initDelay <= 0 {
+		initDelay = 3 * time.Second
+	}
+
+	var debounceTimer *time.Timer
+	var debounceCh <-chan time.Time
+	defer func() {
+		if debounceTimer != nil {
+			debounceTimer.Stop()
+		}
+	}()
+	scheduleWAN := func() {
+		if debounceTimer == nil {
+			debounceTimer = time.NewTimer(debounce)
+			debounceCh = debounceTimer.C
+			return
+		}
+		if !debounceTimer.Stop() {
+			select {
+			case <-debounceTimer.C:
+			default:
+			}
+		}
+		debounceTimer.Reset(debounce)
+	}
+
+	// Initial quick pass shortly after startup to ensure records converge promptly.
+	initTimer := time.NewTimer(initDelay)
+	defer initTimer.Stop()
+	initDone := false
+	for !initDone {
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.wanCh:
+			scheduleWAN()
+		case <-initTimer.C:
+			s.runScheduledSync(ctx, false)
+			initDone = true
+		}
 	}
 
 	ticker := time.NewTicker(15 * time.Second)
@@ -770,14 +838,18 @@ func (s *Store) runScheduler(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-s.wanCh:
+			scheduleWAN()
+		case <-debounceCh:
+			debounceCh = nil
+			debounceTimer = nil
+			s.runScheduledSync(ctx, true)
 		case <-ticker.C:
 			s.mu.Lock()
 			due := !s.now().Before(s.nextSyncAt)
 			s.mu.Unlock()
 			if due {
-				syncCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-				_, _ = s.Sync(syncCtx, "", false)
-				cancel()
+				s.runScheduledSync(ctx, false)
 			}
 		}
 	}

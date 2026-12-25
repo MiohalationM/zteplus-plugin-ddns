@@ -138,6 +138,18 @@ func Main() {
 		store.runScheduler(ctx)
 	}()
 
+	eventsDone := make(chan struct{})
+	if evClient := newHostEventClientFromEnv(); evClient.Enabled() {
+		go func() {
+			defer close(eventsDone)
+			evClient.SubscribeEvents(ctx, func(evType string, data []byte) {
+				handleHostEvent(evType, data, store.TriggerWANEvent)
+			})
+		}()
+	} else {
+		close(eventsDone)
+	}
+
 	errCh := make(chan error, 1)
 	go func() {
 		log.Printf("ddns: listening on %s (data-dir=%s)", *listen, *dataDir)
@@ -149,6 +161,7 @@ func Main() {
 	select {
 	case err := <-errCh:
 		stop()
+		<-eventsDone
 		<-schedDone
 		store.summary.stop()
 		log.Fatalf("ddns: server error: %v", err)
@@ -157,6 +170,7 @@ func Main() {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
+		<-eventsDone
 		<-schedDone
 		store.summary.stop()
 	}

@@ -39,7 +39,7 @@ func (c ProviderConfig) client() *http.Client {
 	if c.Client != nil {
 		return c.Client
 	}
-	return &http.Client{Timeout: httpTimeout}
+	return defaultOutboundHTTPClient()
 }
 
 func (c ProviderConfig) now() time.Time {

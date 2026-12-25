@@ -11,6 +11,7 @@ const (
 	maxIntervalMin            = 1440
 	defaultTTL                = 600
 	errorBackoff              = 15 * time.Minute
+	defaultWANDebounce        = 3 * time.Second
 	httpTimeout               = 15 * time.Second
 )
 
