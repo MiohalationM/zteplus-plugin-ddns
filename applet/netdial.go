@@ -2,10 +2,15 @@ package applet
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +22,8 @@ const (
 	defaultDialTimeout        = 10 * time.Second
 	maxPrimaryDialBudget      = 2 * time.Second
 	loopbackDNSTimeout        = 3 * time.Second
+	maxCABundleBytes          = 2 << 20
+	defaultHostCAFile         = "/Plugin/zteplus/config/ca-certificates.crt"
 )
 
 var (
@@ -186,19 +193,147 @@ func dialOutboundWithFallback(ctx context.Context, network, addr string) (net.Co
 	return dialTCPWithLoopbackDNSFallback(ctx, network, addr, defaultTCPDial, loopbackDNSAddr())
 }
 
+func defaultCACandidates() []string {
+	var paths []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] {
+			return
+		}
+		seen[p] = true
+		paths = append(paths, p)
+	}
+	for _, envKey := range []string{"RPKG_PKG_DIR", "RPKG_DATA_DIR"} {
+		if dir := strings.TrimSpace(os.Getenv(envKey)); dir != "" {
+			// Standard layout: <hostRoot>/plugins/<id> or <hostRoot>/data/<id>.
+			hostRoot := filepath.Dir(filepath.Dir(filepath.Clean(dir)))
+			if hostRoot != "" && hostRoot != "." && hostRoot != string(filepath.Separator) {
+				add(filepath.Join(hostRoot, "config", "ca-certificates.crt"))
+			}
+		}
+	}
+	add(defaultHostCAFile)
+	return paths
+}
+
+// loadFallbackRootCAs appends ZTEPlus's bundled Mozilla CA store when SSL_CERT_FILE
+// is unset (ZTEPlus v2.0–v2.3.0 hosts) so stock routers missing /etc/ssl or modern
+// roots (e.g. GTS Root R4 for Cloudflare WE1) verify TLS cleanly.
+func loadFallbackRootCAs(candidates ...string) *x509.CertPool {
+	if strings.TrimSpace(os.Getenv("SSL_CERT_FILE")) != "" {
+		return nil
+	}
+	if len(candidates) == 0 {
+		candidates = defaultCACandidates()
+	}
+	for _, path := range candidates {
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		info, statErr := f.Stat()
+		if statErr != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+			_ = f.Close()
+			continue
+		}
+		pemBytes, readErr := io.ReadAll(io.LimitReader(f, maxCABundleBytes))
+		_ = f.Close()
+		if readErr != nil || len(pemBytes) == 0 {
+			continue
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if pool.AppendCertsFromPEM(pemBytes) {
+			return pool
+		}
+	}
+	return nil
+}
+
+func classifyNetErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "连接超时"
+	}
+	var (
+		unknownAuth x509.UnknownAuthorityError
+		certInvalid x509.CertificateInvalidError
+		hostErr     x509.HostnameError
+		sysRootsErr x509.SystemRootsError
+		certVerify  *tls.CertificateVerificationError
+		dnsErr      *net.DNSError
+		netErr      net.Error
+	)
+	if errors.As(err, &unknownAuth) || errors.As(err, &certInvalid) ||
+		errors.As(err, &hostErr) || errors.As(err, &sysRootsErr) ||
+		errors.As(err, &certVerify) {
+		return "TLS 证书校验失败"
+	}
+	if errors.As(err, &dnsErr) {
+		return "DNS 解析失败"
+	}
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "连接超时"
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return "连接意外中断"
+	}
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "x509:") || strings.Contains(lower, "tls:") || strings.Contains(lower, "certificate"):
+		return "TLS 证书校验失败"
+	case strings.Contains(lower, "connection refused"):
+		return "连接被拒绝"
+	case strings.Contains(lower, "network is unreachable") || strings.Contains(lower, "no route to host"):
+		return "网络不可达"
+	case strings.Contains(lower, "connection reset"):
+		return "连接被对端重置"
+	}
+	return ""
+}
+
+func formatNetErr(prefix string, err error) error {
+	if reason := classifyNetErr(err); reason != "" {
+		return fmt.Errorf("%s（%s）", prefix, reason)
+	}
+	return errors.New(prefix)
+}
+
+func newOutboundHTTPClient(caCandidates ...string) *http.Client {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.DialContext = dialOutboundWithFallback
+	if pool := loadFallbackRootCAs(caCandidates...); pool != nil {
+		var tlsCfg *tls.Config
+		if tr.TLSClientConfig != nil {
+			tlsCfg = tr.TLSClientConfig.Clone()
+		} else {
+			tlsCfg = &tls.Config{}
+		}
+		if tlsCfg.MinVersion < tls.VersionTLS12 {
+			tlsCfg.MinVersion = tls.VersionTLS12
+		}
+		tlsCfg.RootCAs = pool
+		tr.TLSClientConfig = tlsCfg
+	}
+	return &http.Client{
+		Timeout:   httpTimeout,
+		Transport: tr,
+	}
+}
+
 func defaultOutboundHTTPClient() *http.Client {
 	outboundClientOnce.Do(func() {
-		var tr *http.Transport
-		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
-			tr = base.Clone()
-		} else {
-			tr = &http.Transport{}
-		}
-		tr.DialContext = dialOutboundWithFallback
-		outboundHTTPClient = &http.Client{
-			Timeout:   httpTimeout,
-			Transport: tr,
-		}
+		outboundHTTPClient = newOutboundHTTPClient()
 	})
 	return outboundHTTPClient
 }

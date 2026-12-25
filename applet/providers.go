@@ -162,7 +162,7 @@ func cfDoJSON(ctx context.Context, client *http.Client, method, endpoint, token 
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("连接 Cloudflare 接口失败")
+		return 0, formatNetErr("连接 Cloudflare 接口失败", err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -326,7 +326,7 @@ func alidnsCall(ctx context.Context, cfg ProviderConfig, accessKey, accessSecret
 	}
 	resp, err := cfg.client().Do(req)
 	if err != nil {
-		return fmt.Errorf("连接阿里云 DNS 接口失败")
+		return formatNetErr("连接阿里云 DNS 接口失败", err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -486,7 +486,7 @@ func dnspodCall(ctx context.Context, cfg ProviderConfig, secretID, secretKey, ac
 
 	resp, err := cfg.client().Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("连接腾讯云 DNSPod 接口失败")
+		return nil, formatNetErr("连接腾讯云 DNSPod 接口失败", err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -704,7 +704,7 @@ func syncWebhook(ctx context.Context, cfg ProviderConfig, task *Task, ip string)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return providerOutcome{}, fmt.Errorf("Webhook 请求失败：%s", maskWebhookURL(finalURL))
+		return providerOutcome{}, formatNetErr("Webhook 请求失败："+maskWebhookURL(finalURL), err)
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))

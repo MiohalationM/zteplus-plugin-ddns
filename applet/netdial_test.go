@@ -2,10 +2,17 @@ package applet
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/binary"
+	"encoding/pem"
 	"errors"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -222,5 +229,63 @@ func TestDialTCPWithLoopbackDNSFallback(t *testing.T) {
 	}
 	if cl2 := (ProviderConfig{}).client(); cl2 != cl {
 		t.Fatalf("expected shared pooled default outbound HTTP client")
+	}
+}
+
+func TestFallbackRootCAsAndNetErrClassify(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	caPath := filepath.Join(t.TempDir(), "ca-certificates.crt")
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	if err := os.WriteFile(caPath, certPEM, 0o600); err != nil {
+		t.Fatalf("write test ca: %v", err)
+	}
+
+	// Without fallback CA and without SSL_CERT_FILE, self-signed TLS fails and classifies cleanly.
+	t.Setenv("SSL_CERT_FILE", "")
+	plainClient := newOutboundHTTPClient(filepath.Join(t.TempDir(), "nonexistent.crt"))
+	_, err := plainClient.Get(srv.URL)
+	if err == nil {
+		t.Fatal("expected TLS failure without fallback CA")
+	}
+	if got := classifyNetErr(err); got != "TLS 证书校验失败" {
+		t.Fatalf("classifyNetErr(tls) = %q, want TLS 证书校验失败 (err=%v)", got, err)
+	}
+
+	// With fallback CA bundle, TLS succeeds without relying on system /etc/ssl.
+	caClient := newOutboundHTTPClient(caPath)
+	resp, err := caClient.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("expected TLS success with fallback CA: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	// When host injects SSL_CERT_FILE, fallback RootCAs stays nil so Go uses SSL_CERT_FILE.
+	t.Setenv("SSL_CERT_FILE", caPath)
+	if pool := loadFallbackRootCAs(caPath); pool != nil {
+		t.Fatal("expected loadFallbackRootCAs to defer when SSL_CERT_FILE is set")
+	}
+
+	// Error classifier covers common router failure modes without leaking raw strings.
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{context.DeadlineExceeded, "连接超时"},
+		{&net.DNSError{Err: "no such host", Name: "api.cloudflare.com"}, "DNS 解析失败"},
+		{x509.UnknownAuthorityError{}, "TLS 证书校验失败"},
+		{io.EOF, "连接意外中断"},
+		{errors.New("dial tcp 1.1.1.1:443: connect: connection refused"), "连接被拒绝"},
+	}
+	for _, tc := range cases {
+		if got := classifyNetErr(tc.err); got != tc.want {
+			t.Fatalf("classifyNetErr(%v) = %q, want %q", tc.err, got, tc.want)
+		}
+	}
+	if msg := formatNetErr("连接 Cloudflare 接口失败", x509.UnknownAuthorityError{}).Error(); !strings.Contains(msg, "TLS 证书校验失败") {
+		t.Fatalf("unexpected formatted message: %q", msg)
 	}
 }
