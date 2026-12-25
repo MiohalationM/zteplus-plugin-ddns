@@ -14,6 +14,8 @@ import (
 
 const (
 	defaultLoopbackDNSPortNum = 1054
+	defaultDialTimeout        = 10 * time.Second
+	maxPrimaryDialBudget      = 2 * time.Second
 	loopbackDNSTimeout        = 3 * time.Second
 )
 
@@ -26,7 +28,7 @@ type dialContextFunc func(ctx context.Context, network, addr string) (net.Conn, 
 
 func defaultTCPDial(ctx context.Context, network, addr string) (net.Conn, error) {
 	d := net.Dialer{
-		Timeout:   10 * time.Second,
+		Timeout:   defaultDialTimeout,
 		KeepAlive: 30 * time.Second,
 	}
 	return d.DialContext(ctx, network, addr)
@@ -62,29 +64,62 @@ func ipMatchesNetwork(ip net.IP, network string) bool {
 	}
 }
 
+func remainingBudget(ctx context.Context, fallback time.Duration) time.Duration {
+	if dl, ok := ctx.Deadline(); ok {
+		return time.Until(dl)
+	}
+	return fallback
+}
+
 // dialTCPWithLoopbackDNSFallback dials addr using primaryDial first.
-// On cold boot when /etc/resolv.conf points to an unavailable resolver (e.g. [::1]:53),
+// On cold boot when /etc/resolv.conf points to an unavailable or silently hanging resolver
+// (e.g. [::1]:53 or blackholed UDP:53), primary lookup is bounded to min(remaining/2, 2s) so
 // hostname lookups fall back to ZTEPlus's local loopback DNS (127.0.0.1:$RPKG_DNS_PORT, default 1054).
 func dialTCPWithLoopbackDNSFallback(ctx context.Context, network, addr string, primaryDial dialContextFunc, dnsAddr string) (net.Conn, error) {
 	if primaryDial == nil {
 		primaryDial = defaultTCPDial
 	}
-	conn, primaryErr := primaryDial(ctx, network, addr)
+	host, port, splitErr := net.SplitHostPort(addr)
+	canFallback := splitErr == nil && host != "" && !isLiteralOrLocalHost(host) && strings.TrimSpace(dnsAddr) != ""
+
+	var (
+		conn       net.Conn
+		primaryErr error
+	)
+	if canFallback {
+		rem := remainingBudget(ctx, defaultDialTimeout)
+		if rem <= 0 {
+			return nil, context.DeadlineExceeded
+		}
+		primaryBudget := min(rem/2, maxPrimaryDialBudget)
+		if primaryBudget <= 0 {
+			primaryBudget = rem
+		}
+		primaryCtx, primaryCancel := context.WithTimeout(ctx, primaryBudget)
+		conn, primaryErr = primaryDial(primaryCtx, network, addr)
+		primaryCancel()
+	} else {
+		conn, primaryErr = primaryDial(ctx, network, addr)
+	}
 	if primaryErr == nil {
 		return conn, nil
 	}
-	if ctx.Err() != nil {
-		return nil, primaryErr
-	}
-	host, port, splitErr := net.SplitHostPort(addr)
-	if splitErr != nil || host == "" || isLiteralOrLocalHost(host) || strings.TrimSpace(dnsAddr) == "" {
+	if !canFallback || ctx.Err() != nil {
 		return nil, primaryErr
 	}
 
+	rem := remainingBudget(ctx, defaultDialTimeout)
+	if rem <= 0 {
+		return nil, primaryErr
+	}
+	dnsBudget := min(rem/2, loopbackDNSTimeout)
+	if dnsBudget <= 0 {
+		dnsBudget = rem
+	}
 	resolver := &net.Resolver{
 		PreferGo: true,
 		Dial: func(rctx context.Context, rnet, _ string) (net.Conn, error) {
-			d := net.Dialer{Timeout: loopbackDNSTimeout}
+			d := net.Dialer{Timeout: dnsBudget}
 			switch rnet {
 			case "tcp", "tcp4", "tcp6":
 				rnet = "tcp4"
@@ -95,7 +130,7 @@ func dialTCPWithLoopbackDNSFallback(ctx context.Context, network, addr string, p
 		},
 	}
 
-	lookupCtx, cancel := context.WithTimeout(ctx, loopbackDNSTimeout)
+	lookupCtx, cancel := context.WithTimeout(ctx, dnsBudget)
 	ips, lookupErr := resolver.LookupIPAddr(lookupCtx, host)
 	cancel()
 	if lookupErr != nil || len(ips) == 0 {
@@ -105,18 +140,37 @@ func dialTCPWithLoopbackDNSFallback(ctx context.Context, network, addr string, p
 		return nil, fmt.Errorf("%w (loopback DNS %s returned no addresses)", primaryErr, dnsAddr)
 	}
 
+	matching := make([]net.IPAddr, 0, len(ips))
+	for _, ip := range ips {
+		if ipMatchesNetwork(ip.IP, network) {
+			matching = append(matching, ip)
+		}
+	}
+	if len(matching) == 0 {
+		return nil, fmt.Errorf("%w (loopback DNS %s returned no compatible addresses for %s)", primaryErr, dnsAddr, network)
+	}
+
 	var (
-		d       = net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		d       = net.Dialer{KeepAlive: 30 * time.Second}
 		lastErr error
 	)
-	for _, ip := range ips {
+	for i, ip := range matching {
 		if ctx.Err() != nil {
 			break
 		}
-		if !ipMatchesNetwork(ip.IP, network) {
-			continue
+		rem = remainingBudget(ctx, defaultDialTimeout)
+		if rem <= 0 {
+			lastErr = context.DeadlineExceeded
+			break
 		}
-		c, err := d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		left := time.Duration(len(matching) - i)
+		attemptBudget := min(defaultDialTimeout, rem/left)
+		if attemptBudget <= 0 {
+			attemptBudget = rem
+		}
+		dialCtx, dialCancel := context.WithTimeout(ctx, attemptBudget)
+		c, err := d.DialContext(dialCtx, network, net.JoinHostPort(ip.String(), port))
+		dialCancel()
 		if err == nil {
 			return c, nil
 		}

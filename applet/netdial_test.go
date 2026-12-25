@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func startMockDNSServer(t *testing.T, answers map[string]net.IP) (string, *atomic.Int32) {
@@ -181,7 +182,36 @@ func TestDialTCPWithLoopbackDNSFallback(t *testing.T) {
 		t.Fatalf("expected mock DNS to be queried on fallback")
 	}
 
-	// 5. ProviderConfig default client reuses fallback-enabled transport.
+	// 5. Silently hanging primary lookup is bounded to min(remaining/2, 2s) so fallback succeeds within deadline.
+	hangCtx, hangCancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer hangCancel()
+	before = queries.Load()
+	start := time.Now()
+	conn, err = dialTCPWithLoopbackDNSFallback(hangCtx, "tcp4", "coldboot.example:"+port, func(pctx context.Context, _ string, _ string) (net.Conn, error) {
+		<-pctx.Done()
+		return nil, pctx.Err()
+	}, dnsAddr)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("expected fallback to succeed after hanging primary lookup: %v (elapsed=%v)", err, elapsed)
+	}
+	_ = conn.Close()
+	if queries.Load() <= before {
+		t.Fatalf("expected mock DNS query after primary timeout")
+	}
+	if elapsed >= 380*time.Millisecond {
+		t.Fatalf("expected bounded primary lookup leaving headroom, elapsed=%v", elapsed)
+	}
+
+	// 6. Incompatible IP family (tcp6 against IPv4-only answer) fails cleanly without dialing IPv4.
+	_, err = dialTCPWithLoopbackDNSFallback(context.Background(), "tcp6", "coldboot.example:"+port, func(context.Context, string, string) (net.Conn, error) {
+		return nil, errors.New("resolver down")
+	}, dnsAddr)
+	if err == nil {
+		t.Fatal("expected tcp6 to reject IPv4-only loopback DNS answer")
+	}
+
+	// 7. ProviderConfig default client reuses fallback-enabled transport.
 	cl := ProviderConfig{}.client()
 	if cl == nil || cl.Timeout != httpTimeout {
 		t.Fatalf("unexpected default client: %+v", cl)

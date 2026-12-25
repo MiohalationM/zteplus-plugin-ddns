@@ -95,15 +95,20 @@ func TestSSEWANChangedParsingAndDispatch(t *testing.T) {
 		synced bool
 	}
 	var (
-		mu     sync.Mutex
-		events []gotEvent
-		calls  int
+		mu        sync.Mutex
+		events    []gotEvent
+		upCalls   int
+		downCalls int
 	)
 	client := newHostEventClient(mockHost.URL, "test-sse-token", mockHost.Client())
 	if err := client.readEventStream(context.Background(), func(evType string, data []byte) {
 		synced := handleHostEvent(evType, data, func() {
 			mu.Lock()
-			calls++
+			upCalls++
+			mu.Unlock()
+		}, func() {
+			mu.Lock()
+			downCalls++
 			mu.Unlock()
 		})
 		mu.Lock()
@@ -132,8 +137,8 @@ func TestSSEWANChangedParsingAndDispatch(t *testing.T) {
 			t.Fatalf("event[%d] = %+v, want %+v", i, events[i], w)
 		}
 	}
-	if calls != 6 {
-		t.Fatalf("expected 6 sync triggers, got %d", calls)
+	if upCalls != 6 || downCalls != 2 {
+		t.Fatalf("expected 6 up triggers and 2 down cancels, got up=%d down=%d", upCalls, downCalls)
 	}
 
 	// Verify 403/404 stop retrying via errEventsUnsupported.
@@ -244,6 +249,89 @@ func TestWANEventDebouncedSyncClearsBackoffAndSkipsUnchanged(t *testing.T) {
 	time.Sleep(80 * time.Millisecond)
 	if got := hits.Load(); got != 3 {
 		t.Fatalf("expected unchanged IP after WAN event to skip provider call, got hits=%d", got)
+	}
+
+	cancel()
+	<-done
+}
+
+func TestWANEventCancelDebounceOnDown(t *testing.T) {
+	var hits atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer ts.Close()
+
+	snap := netSnapshot{listInterfaces: func() ([]InterfaceInfo, error) {
+		return []InterfaceInfo{{Name: "ppp0", Up: true, IPv4: []string{"1.2.3.4"}}}, nil
+	}}
+	store, err := newStore(t.TempDir(), ProviderConfig{Client: ts.Client()}, snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.freeSpaceFn = func(string) (uint64, error) { return 10 << 20, nil }
+	store.initDelay = 10 * time.Millisecond
+	store.wanDebounce = 60 * time.Millisecond
+
+	_, err = store.CreateTask(TaskInput{
+		Provider:   ProviderWebhook,
+		Domain:     "nas.example.com",
+		RecordType: "A",
+		IPSource:   IPSourceInterface,
+		WebhookURL: ts.URL + "/hook?ip={ip}",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Put task into error backoff.
+	_, _ = store.Sync(context.Background(), "", false)
+	_, _ = store.Sync(context.Background(), "", false)
+	if hits.Load() != 2 {
+		t.Fatalf("expected 2 initial failure hits, got %d", hits.Load())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		store.runScheduler(ctx)
+	}()
+
+	// Wait past initial startup pass (backoff keeps hits at 2).
+	time.Sleep(40 * time.Millisecond)
+	if hits.Load() != 2 {
+		t.Fatalf("expected backoff to suppress startup retry, got %d", hits.Load())
+	}
+
+	// Rapid up -> down flap within debounce window must cancel pending sync and preserve backoff.
+	store.TriggerWANEvent()
+	time.Sleep(15 * time.Millisecond)
+	store.CancelPendingWANEvent()
+	time.Sleep(120 * time.Millisecond)
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("expected wan_changed up=false to cancel pending sync, got hits=%d", got)
+	}
+	store.mu.Lock()
+	var hasBackoff bool
+	for _, rt := range store.runtime {
+		if rt != nil && !rt.backoffUntil.IsZero() {
+			hasBackoff = true
+		}
+	}
+	store.mu.Unlock()
+	if !hasBackoff {
+		t.Fatal("expected error backoff to remain intact after canceled WAN flap")
+	}
+
+	// Also verify back-to-back up then down before scheduler reads signal cancels cleanly.
+	store.TriggerWANEvent()
+	store.CancelPendingWANEvent()
+	time.Sleep(120 * time.Millisecond)
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("expected coalesced up->down to skip sync, got hits=%d", got)
 	}
 
 	cancel()

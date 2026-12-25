@@ -143,7 +143,7 @@ func Main() {
 		go func() {
 			defer close(eventsDone)
 			evClient.SubscribeEvents(ctx, func(evType string, data []byte) {
-				handleHostEvent(evType, data, store.TriggerWANEvent)
+				handleHostEvent(evType, data, store.TriggerWANEvent, store.CancelPendingWANEvent)
 			})
 		}()
 	} else {

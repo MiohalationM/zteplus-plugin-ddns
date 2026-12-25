@@ -28,6 +28,12 @@ type taskRuntime struct {
 	backoffUntil time.Time
 }
 
+const (
+	wanSignalNone uint8 = iota
+	wanSignalUp
+	wanSignalDown
+)
+
 // Store owns persistent state.json (0600), RAM history, and task synchronization.
 type Store struct {
 	mu          sync.Mutex
@@ -43,6 +49,7 @@ type Store struct {
 	notifier    *hostNotifier
 	summary     *summaryReporter
 	wanCh       chan struct{}
+	wanSignal   uint8
 	wanDebounce time.Duration
 	initDelay   time.Duration
 }
@@ -757,12 +764,25 @@ func (s *Store) commitResult(task Task, oldIP, newIP, status, msg string, now ti
 	}
 }
 
-// TriggerWANEvent requests a debounced DDNS sync after a host WAN event.
+// TriggerWANEvent requests a debounced DDNS sync after a host WAN-up event.
 // Unlike manual sync, unchanged IPs still hit the scheduled fast path (zero flash wear).
 func (s *Store) TriggerWANEvent() {
+	s.setWANSignal(wanSignalUp)
+}
+
+// CancelPendingWANEvent cancels any armed WAN debounce timer when WAN drops (up: false),
+// so rapid up->down flaps do not fire a doomed sync that clears error backoff.
+func (s *Store) CancelPendingWANEvent() {
+	s.setWANSignal(wanSignalDown)
+}
+
+func (s *Store) setWANSignal(sig uint8) {
 	if s == nil || s.wanCh == nil {
 		return
 	}
+	s.mu.Lock()
+	s.wanSignal = sig
+	s.mu.Unlock()
 	select {
 	case s.wanCh <- struct{}{}:
 	default:
@@ -801,6 +821,19 @@ func (s *Store) runScheduler(ctx context.Context) {
 			debounceTimer.Stop()
 		}
 	}()
+	cancelWAN := func() {
+		if debounceTimer == nil {
+			return
+		}
+		if !debounceTimer.Stop() {
+			select {
+			case <-debounceTimer.C:
+			default:
+			}
+		}
+		debounceTimer = nil
+		debounceCh = nil
+	}
 	scheduleWAN := func() {
 		if debounceTimer == nil {
 			debounceTimer = time.NewTimer(debounce)
@@ -815,6 +848,18 @@ func (s *Store) runScheduler(ctx context.Context) {
 		}
 		debounceTimer.Reset(debounce)
 	}
+	applyWANSignal := func() {
+		s.mu.Lock()
+		sig := s.wanSignal
+		s.wanSignal = wanSignalNone
+		s.mu.Unlock()
+		switch sig {
+		case wanSignalUp:
+			scheduleWAN()
+		case wanSignalDown:
+			cancelWAN()
+		}
+	}
 
 	// Initial quick pass shortly after startup to ensure records converge promptly.
 	initTimer := time.NewTimer(initDelay)
@@ -825,7 +870,7 @@ func (s *Store) runScheduler(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-s.wanCh:
-			scheduleWAN()
+			applyWANSignal()
 		case <-initTimer.C:
 			s.runScheduledSync(ctx, false)
 			initDone = true
@@ -839,10 +884,19 @@ func (s *Store) runScheduler(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-s.wanCh:
-			scheduleWAN()
+			applyWANSignal()
 		case <-debounceCh:
+			s.mu.Lock()
+			canceled := s.wanSignal == wanSignalDown
+			if canceled {
+				s.wanSignal = wanSignalNone
+			}
+			s.mu.Unlock()
 			debounceCh = nil
 			debounceTimer = nil
+			if canceled {
+				continue
+			}
 			s.runScheduledSync(ctx, true)
 		case <-ticker.C:
 			s.mu.Lock()

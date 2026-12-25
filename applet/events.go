@@ -193,15 +193,18 @@ func parseWANChangedPayload(data []byte) (up *bool, iface string) {
 	return up, iface
 }
 
-func handleHostEvent(evType string, data []byte, onSync func()) bool {
+func handleHostEvent(evType string, data []byte, onUp, onDown func()) bool {
 	switch evType {
 	case "wan_changed":
 		up, iface := parseWANChangedPayload(data)
 		if up != nil && !*up {
 			if iface != "" {
-				log.Printf("ddns: received host event %q (iface=%s, up=false), skipping sync", evType, iface)
+				log.Printf("ddns: received host event %q (iface=%s, up=false), canceling pending sync", evType, iface)
 			} else {
-				log.Printf("ddns: received host event %q (up=false), skipping sync", evType)
+				log.Printf("ddns: received host event %q (up=false), canceling pending sync", evType)
+			}
+			if onDown != nil {
+				onDown()
 			}
 			return false
 		}
@@ -215,14 +218,14 @@ func handleHostEvent(evType string, data []byte, onSync func()) bool {
 		default:
 			log.Printf("ddns: received host event %q, scheduling debounced sync", evType)
 		}
-		if onSync != nil {
-			onSync()
+		if onUp != nil {
+			onUp()
 		}
 		return true
 	case "wan_ip_changed", "wan_reconnected":
 		log.Printf("ddns: received host event %q, scheduling debounced sync", evType)
-		if onSync != nil {
-			onSync()
+		if onUp != nil {
+			onUp()
 		}
 		return true
 	default:
