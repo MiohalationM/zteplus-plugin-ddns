@@ -365,7 +365,7 @@ func TestManifestDeclaresEventsSub(t *testing.T) {
 		if !hasEvents {
 			t.Fatalf("%s missing host_api scope events:sub: %v", name, m.HostAPI)
 		}
-		if m.RequiresPkg.ID != "zteplus-box" || m.RequiresPkg.MinVersion != "2.3.0" {
+		if m.RequiresPkg.ID != "zteplus-box" || m.RequiresPkg.MinVersion != "2.3.1" {
 			t.Fatalf("%s unexpected requires_pkg: %+v", name, m.RequiresPkg)
 		}
 	}
